@@ -7,11 +7,106 @@
 #
 # 边界：这里只有 Linux。cfg(windows) 与 cfg(target_os = "macos") 的代码不编译也不测试，
 #       合并判定仍然只看 GitHub Actions 上三个平台的结果。
+#       Linux 的 sk-tui 发布例外：推 v* 标签时在这里编译并传到 cnb 的 Release（见下面 v* 段）。
 #
 # 为什么两个事件都挂在 "**" 下：
 #   CNB 的分支匹配分两阶段，glob 阶段命中后不再进入 $ 兜底
 #   （docs.cnb.cool/zh/build/trigger-rule.md#匹配策略）。
 #   只写 $: vscode: 的话，加了 "**": push: 就会让 vscode 事件永远不触发。
+#
+# ── sk-tui 的 Linux 发布流水线 ─────────────────────────────────────────────
+# 下面 v* 下的 tag_push：推 v* 标签时建 Release，并把 Linux x64 的 sk-tui 作为附件传上去。
+# 详见那一段的注释。
+
+# 推 v* 标签 → 发布 Release，附件是 Linux x64 的 sk-tui。
+#
+# 为什么放在 cnb：GitHub 的 release.yml 已经在 5 个目标上构建并签名（macOS 公证、
+# Windows、Linux x64/arm64），但 macOS 两路要等 Apple 的公证，一轮通常 20 分钟以上，
+# 而且 macOS runner 排不上时整轮会被平台取消（见 PR #1 的记录）。这里只出 Linux x64
+# 的 sk-tui，用同一个 warm 镜像和同一套 Linux 系统库，编译约 2–3 分钟，作为 Linux
+# 用户能最快拿到的那一份。权威产物仍然是 GitHub Release；这里的附件命名与 GitHub
+# 的资产名一致（sk-tui-Linux-x64），方便同一个下载脚本换源。
+#
+# tag_push 的配置键是 tag 名的 glob（docs.cnb.cool/zh/build/trigger-rule.md#tag-事件），
+# 所以 v*: 只匹配 v 开头的标签，与 GitHub release.yml 的 tags: ['v*'] 对齐；
+# $CNB_BRANCH 在 tag_push 事件下就是 tag 名。
+#
+# 顺序：先建 Release（git:release），再编译，最后上传附件。git:release 的默认
+# overlying=false 是"先删后建"，重跑流水线时不会在旧 Release 上叠加重复附件。
+#
+# 不跑 npm run build：sk-tui 不走 tauri::generate_context!（那是桌面入口 lib.rs 用的），
+# 和 GitHub release.yml 一样只需要 cargo build --release --bin sk-tui。
+#
+# 以 tester 运行，不用 root：
+#   - 与 push 流水线的 Linux 测试同一身份，src-tauri/target 卷里 root 跑 cargo test
+#     留下的产物权限不一致时 cargo 不会报错但缓存会失效；
+#   - GIT_CONFIG_NOSYSTEM=1：CNB 的系统 git 配置会尝试签名提交，环境里没有密钥
+#     （build.rs 不提交，但 tauri-build 会读 git 状态，保险起见同测试一样关掉）。
+"v*":
+  tag_push:
+    - name: Linux sk-tui 发布
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 8
+      docker:
+        # 与 push / vscode 两个流水线逐字相同的构建参数：命中预热过的 warm 镜像
+        # （Cargo.lock / package-lock.json 没变时哈希不变），不用重建 1.2 GB。
+        volumes:
+          - ./src-tauri/target
+        build:
+          dockerfile: .ide/Dockerfile
+          target: warm
+          by:
+            - src-tauri/Cargo.toml
+            - src-tauri/Cargo.lock
+            - package.json
+            - package-lock.json
+          versionBy:
+            - src-tauri/Cargo.lock
+            - package-lock.json
+      stages:
+        - name: 创建 Release
+          # 先建空的 Release：attachments 插件要求 tag 已有对应 Release 才能上传。
+          # tag_push 事件无需传 tag，直接取触发事件的 tag 名。
+          type: git:release
+          options:
+            title: Skills Manager $CNB_BRANCH
+            description: |
+              Linux x64 的 sk-tui 由 CNB 流水线构建并上传；其余平台的产物见 GitHub Release。
+              对应提交：$CNB_COMMIT
+
+        - name: 编译 sk-tui（release）
+          script: |
+            set -eu
+            mkdir -p src-tauri/target src-tauri/gen/schemas
+            chown -R tester:tester src-tauri/target src-tauri/gen
+            # 工作区归 root，tester 写不了；产物放在已 chown 给 tester 的 target/ 下，
+            # 附件插件以 root 运行，读得到。校验也在同一个 su 里跑：sk-tui --version
+            # 会走 cli_bridge 读 HOME 下的副本，身份不同就不是同一个 HOME 了。
+            su tester -s /bin/sh -c '
+              set -eu
+              cd "$CNB_BUILD_WORKSPACE"
+              export GIT_CONFIG_NOSYSTEM=1
+              export CARGO_HOME=/root/.cargo
+              export RUSTUP_HOME=/root/.rustup
+              export PATH=/root/.cargo/bin:$PATH
+              cargo build --release --locked \
+                --manifest-path src-tauri/Cargo.toml \
+                --bin sk-tui
+              # 与 GitHub release.yml 相同的资产名（matrix.label = Linux-x64）。
+              cp src-tauri/target/release/sk-tui src-tauri/target/sk-tui-Linux-x64
+              chmod 755 src-tauri/target/sk-tui-Linux-x64
+              ./src-tauri/target/sk-tui-Linux-x64 --version
+              ls -lh src-tauri/target/sk-tui-Linux-x64
+            '
+
+        - name: 上传 sk-tui 到 Release
+          image: cnbcool/attachments:latest
+          settings:
+            # tag_push 事件默认上传到 $CNB_BRANCH 对应的 Release 附件，无需指定 tag。
+            attachments:
+              - ./src-tauri/target/sk-tui-Linux-x64
+
 
 "**":
   # ── Linux 测试 + 缓存预热流水线 ─────────────────────────────────────────
